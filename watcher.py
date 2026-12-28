@@ -42,6 +42,10 @@ class DiffResult(Enum):
 	SELECTOR_CHANGED = 4
 
 
+class NoContentError(Exception):
+	pass
+
+
 def send_notification(recipient: str, message: str):
 	if not recipient:
 		return
@@ -188,13 +192,6 @@ def check_if_url_changed(
 	# Get full rendered DOM
 	rendered_dom = get_rendered_dom(url, css_selector, wait_time, geckodriver_path)
 
-	# Only report the page as back if it was reported as unreachable before
-	failures = reset_failures(url, cache_dir)
-	if failures >= max_failures:
-		message = f"URL is reachable again: [{nickname}]({url}), after {failures} failed attempts."
-		logging.info(message)
-		send_notification(recipient, message)
-
 	# Load it into the BeautifulSoup parser
 	dom_parser = bs4.BeautifulSoup(rendered_dom, "html.parser")
 
@@ -227,6 +224,17 @@ def check_if_url_changed(
 		# Add separator if not the last element
 		if idx != len(relevant_parts) - 1:
 			content_to_compare.append("##### SEGEMENT SEPARATOR #####")
+
+	# Most likely the page did not load properly, keep the cache as it is
+	if not content_to_compare:
+		raise NoContentError(f"Nothing on the page matches the CSS selector `{css_selector}`.")
+
+	# Only report the page as back if it was reported as failing before
+	failures = reset_failures(url, cache_dir)
+	if failures >= max_failures:
+		message = f"URL can be checked again: [{nickname}]({url}), after {failures} failed attempts."
+		logging.info(message)
+		send_notification(recipient, message)
 
 	logging.info("  Reading cache...")
 
@@ -360,9 +368,14 @@ def check_change(
 				send_notification(recipient, error_message)
 				break
 			# urllib3 errors occur if the driver itself does not respond in time
-			except (WebDriverException, urllib3.exceptions.HTTPError) as e:
+			except (WebDriverException, urllib3.exceptions.HTTPError, NoContentError) as e:
 				failures = count_failure(url, cache_dir)
-				error_message = f"Could not reach [{nickname}]({url}), {failures} time(s) in a row: {e}"
+				error_message = f"Could not check [{nickname}]({url}), {failures} time(s) in a row: {e}"
+
+				# Keep the cache from expiring while the page is failing
+				cache_file_path = get_file_path_for_url(url, cache_dir)
+				if os.path.isfile(cache_file_path):
+					os.utime(cache_file_path)
 
 				if failures >= max_failures:
 					logging.error(error_message)
@@ -371,7 +384,9 @@ def check_change(
 
 				# Notify only once per outage
 				if failures == max_failures:
-					send_notification(recipient, f"URL not reachable: [{nickname}]({url}), {failures} times in a row.")
+					reason = str(e) if isinstance(e, NoContentError) else "The page could not be loaded."
+					message = f"URL could not be checked: [{nickname}]({url}), {failures} times in a row.\n{reason}"
+					send_notification(recipient, message)
 
 				# The driver might be in a broken state, start with a fresh one for the next page
 				close_driver()
@@ -463,7 +478,7 @@ if __name__ == "__main__":
 		type=int,
 		default=3,
 		help=(
-			"Send a notification if a website was not reachable in this many consecutive runs."
+			"Send a notification if a website could not be checked in this many consecutive runs."
 			" Defaults to 3."
 		)
 	)
