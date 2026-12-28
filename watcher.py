@@ -3,23 +3,21 @@
 import argparse
 import datetime
 import difflib
+import hashlib
 import importlib.util
 import json
-import os
-import re
-import time
-import typing
 import logging
-import hashlib
-import bs4
-
+import os
+import time
 from enum import Enum
 
+import bs4
 import selenium.webdriver.remote.webdriver
+import urllib3
 from selenium import webdriver
+from selenium.common.exceptions import NoSuchElementException, WebDriverException
 from selenium.webdriver.firefox import service
 from selenium.webdriver.firefox.options import Options
-from selenium.common.exceptions import NoSuchElementException
 
 spec = importlib.util.spec_from_file_location("notifier.py", "/usr/local/bin/notifier.py")
 notifier = importlib.util.module_from_spec(spec)
@@ -27,9 +25,11 @@ spec.loader.exec_module(notifier)
 
 CONFIG_REQUIRED_PAGE_KEYS = ["name", "url"]
 CONFIG_OPTIONAL_PAGE_KEYS = ["css_selector", "recipient", "page_load_wait_time", "remove_css_selectors"]
+# Must be lower than the 120s after which selenium gives up waiting for the driver
+PAGE_LOAD_TIMEOUT = 60
 
 print_progress: bool = True
-driver: typing.Optional[selenium.webdriver.remote.webdriver.WebDriver] = None
+driver: selenium.webdriver.remote.webdriver.WebDriver | None = None
 
 
 class DiffResult(Enum):
@@ -55,8 +55,9 @@ def get_rendered_dom(url: str, wait_time: int, geckodriver_path: str):
 		options.add_argument("-headless")
 		firefox_service = service.Service(executable_path=geckodriver_path, log_path=os.devnull)
 		driver = webdriver.Firefox(service=firefox_service, options=options)
+		driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
 
-	logging.info(f"  Fetching page...")
+	logging.info("  Fetching page...")
 	driver.get(url)
 
 	# Wait a bit for selenium to finish
@@ -82,12 +83,12 @@ def read_cache(url: str, cache_dir: str):
 	if not os.path.isfile(filepath):
 		return False, False
 
-	with open(filepath, "r") as fh:
+	with open(filepath) as fh:
 		lines = fh.readlines()
 		return lines[0].replace("\n", ""), list(map(lambda x: x.replace("\n", ""), lines[1:]))
 
 
-def write_cache(url: str, css_selector: str, content: typing.List[str], cache_dir: str):
+def write_cache(url: str, css_selector: str, content: list[str], cache_dir: str):
 	filepath = get_file_path_for_url(url, cache_dir)
 
 	with open(filepath, "w") as fh:
@@ -98,13 +99,54 @@ def write_cache(url: str, css_selector: str, content: typing.List[str], cache_di
 				fh.write("\n")
 
 
+def get_failure_file_path(url: str, cache_dir: str):
+	return get_file_path_for_url(url, cache_dir) + "_failures"
+
+
+def count_failure(url: str, cache_dir: str) -> int:
+	filepath = get_failure_file_path(url, cache_dir)
+	failures = 0
+
+	if os.path.isfile(filepath):
+		with open(filepath) as fh:
+			try:
+				failures = int(fh.read())
+			except ValueError:
+				logging.warning(f"Ignoring invalid failure count in '{filepath}'.")
+
+	failures += 1
+
+	with open(filepath, "w") as fh:
+		fh.write(str(failures))
+
+	return failures
+
+
+def reset_failures(url: str, cache_dir: str) -> int:
+	filepath = get_failure_file_path(url, cache_dir)
+	failures = 0
+
+	if os.path.isfile(filepath):
+		with open(filepath) as fh:
+			try:
+				failures = int(fh.read())
+			except ValueError:
+				logging.warning(f"Ignoring invalid failure count in '{filepath}'.")
+
+		os.unlink(filepath)
+
+	return failures
+
+
 def check_if_url_changed(
 	page: dict,
 	wait_time: int,
 	cache_dir: str,
 	diff_dir: str,
-	geckodriver_path: str
-) -> typing.Tuple[DiffResult, str]:
+	geckodriver_path: str,
+	recipient: str,
+	max_failures: int
+) -> tuple[DiffResult, str]:
 
 	nickname = page["name"]
 	url = page["url"]
@@ -112,10 +154,17 @@ def check_if_url_changed(
 	remove_css_selectors = page.get("remove_css_selectors", [])
 
 	logging.info(f"Checking '{nickname}' for changes...")
-	logging.info(f"  Loading DOM...")
+	logging.info("  Loading DOM...")
 
 	# Get full rendered DOM
 	rendered_dom = get_rendered_dom(url, wait_time, geckodriver_path)
+
+	# Only report the page as back if it was reported as unreachable before
+	failures = reset_failures(url, cache_dir)
+	if failures >= max_failures:
+		message = f"URL is reachable again: [{nickname}]({url}), after {failures} failed attempts."
+		logging.info(message)
+		send_notification(recipient, message)
 
 	# Load it into the BeautifulSoup parser
 	dom_parser = bs4.BeautifulSoup(rendered_dom, "html.parser")
@@ -123,7 +172,7 @@ def check_if_url_changed(
 	# Extract the relevant parts by css selector
 	relevant_parts = dom_parser.select(css_selector)
 
-	logging.info(f"  Constructing content to compare...")
+	logging.info("  Constructing content to compare...")
 
 	content_to_compare = []
 	part: bs4.Tag
@@ -150,7 +199,7 @@ def check_if_url_changed(
 		if idx != len(relevant_parts) - 1:
 			content_to_compare.append("##### SEGEMENT SEPARATOR #####")
 
-	logging.info(f"  Reading cache...")
+	logging.info("  Reading cache...")
 
 	# Read the cached data
 	cached_css_selector, cached_segment = read_cache(url, cache_dir)
@@ -158,7 +207,7 @@ def check_if_url_changed(
 	# Nothing to compare against, report that a new URL was initialized
 	if not cached_segment:
 		write_cache(url, css_selector, content_to_compare, cache_dir)
-		logging.info(f"New page initialized.")
+		logging.info("New page initialized.")
 		return DiffResult.INITIALIZED, get_file_name_for_url(url)
 
 	# If the css_selector changed, we need to re-init everything
@@ -171,7 +220,7 @@ def check_if_url_changed(
 	write_cache(url, css_selector, content_to_compare, cache_dir)
 
 	# Diff it
-	logging.info(f"  Diffing...")
+	logging.info("  Diffing...")
 	diff_file_path = get_file_path_for_url(url, diff_dir) + f"_diff_{int(time.time() * 1000)}.html"
 	if cached_segment != content_to_compare:
 		# Create the diff result
@@ -184,11 +233,11 @@ def check_if_url_changed(
 			diff_file_handle.write(soup.prettify())
 
 		# Return the diff file name
-		logging.info(f"Page changed.")
+		logging.info("Page changed.")
 		return DiffResult.CHANGE, os.path.basename(diff_file_path)
-	else:
-		logging.info(f"No change detected.")
-		return DiffResult.NO_CHANGE, ""
+
+	logging.info("No change detected.")
+	return DiffResult.NO_CHANGE, ""
 
 
 def clear_old_files(base_dir: str, max_age_in_seconds: int):
@@ -211,7 +260,7 @@ def parse_pages_config(pages_config_path: str):
 			raise ValueError(message)
 
 	def check_unknown_keys(data: dict, allowed_keys: list, page_idx: int = -1):
-		diff = [item for item in data.keys() if item not in allowed_keys]
+		diff = [item for item in data if item not in allowed_keys]
 		if len(diff) != 0:
 			message = f"Extraneous keys {diff}"
 
@@ -225,7 +274,7 @@ def parse_pages_config(pages_config_path: str):
 	if not os.path.isfile(pages_config_path):
 		raise ValueError(f"Then config file '{pages_config_path}' does not exist.")
 
-	with open(pages_config_path, "r") as fh:
+	with open(pages_config_path) as fh:
 		# Parse JSON and check for consistency
 		try:
 			pages_conf = json.load(fh)
@@ -247,14 +296,15 @@ def parse_pages_config(pages_config_path: str):
 
 
 def check_change(
-	pages: typing.List[typing.Dict],
+	pages: list[dict],
 	cache_dir: str,
 	cache_url: str,
 	diff_dir: str,
 	diff_url: str,
 	geckodriver_path: str,
 	default_recipient: str = None,
-	default_page_load_wait_time: int = 5
+	default_page_load_wait_time: int = 5,
+	max_failures: int = 3
 ):
 
 	for page in pages:
@@ -267,7 +317,9 @@ def check_change(
 		# Maybe has to run twice if the selector changed
 		for _ in range(2):
 			try:
-				result, file_name = check_if_url_changed(page, wait_time, cache_dir, diff_dir, geckodriver_path)
+				result, file_name = check_if_url_changed(
+					page, wait_time, cache_dir, diff_dir, geckodriver_path, recipient, max_failures
+				)
 			except ValueError as ve:
 				error_message = f"Error occured for [{nickname}]({url}): {ve}"
 				logging.error(error_message)
@@ -278,15 +330,32 @@ def check_change(
 				logging.error(error_message)
 				send_notification(recipient, error_message)
 				break
+			# urllib3 errors occur if the driver itself does not respond in time
+			except (WebDriverException, urllib3.exceptions.HTTPError) as e:
+				failures = count_failure(url, cache_dir)
+				error_message = f"Could not reach [{nickname}]({url}), {failures} time(s) in a row: {e}"
+
+				if failures >= max_failures:
+					logging.error(error_message)
+				else:
+					logging.warning(error_message)
+
+				# Notify only once per outage
+				if failures == max_failures:
+					send_notification(recipient, f"URL not reachable: [{nickname}]({url}), {failures} times in a row.")
+
+				# The driver might be in a broken state, start with a fresh one for the next page
+				close_driver()
+				break
 
 			if result == DiffResult.INITIALIZED:
 				message = f"Initialized new URL to watch: [{nickname}]({url})."
 				message += f"\nUsed CSS selector: `{css_selector}`."
 
 				if cache_url is not None:
-					message += f"\nThe segment that will be scanned for can be checked"
+					message += "\nThe segment that will be scanned for can be checked"
 					message += f" for correctness [here]({cache_url}{file_name})."
-					message += f"\nFirst line is the css selector and not part of the segment."
+					message += "\nFirst line is the css selector and not part of the segment."
 
 				send_notification(recipient, message)
 			elif result == DiffResult.CHANGE:
@@ -304,9 +373,15 @@ def check_change(
 
 
 def close_driver():
+	global driver
+
 	if driver is not None:
-		driver.quit()
-		logging.info("Closed selenium driver.")
+		try:
+			driver.quit()
+			logging.info("Closed selenium driver.")
+		except (WebDriverException, urllib3.exceptions.HTTPError) as e:
+			logging.warning(f"Failed to close selenium driver: {e}")
+		driver = None
 
 
 if __name__ == "__main__":
@@ -352,6 +427,15 @@ if __name__ == "__main__":
 		help="The default time to wait for a page to load if not given in a page configuration. Defaults to 5 seconds."
 	)
 	parser.add_argument(
+		"--max-failures",
+		type=int,
+		default=3,
+		help=(
+			"Send a notification if a website was not reachable in this many consecutive runs."
+			" Defaults to 3."
+		)
+	)
+	parser.add_argument(
 		"--quiet", "-q",
 		action="store_true",
 		help="Supress output (except errors and stack traces)."
@@ -363,6 +447,9 @@ if __name__ == "__main__":
 		help="The maximum age for a file (diff or cache) to be kept around without modification. Defaults to 7 days."
 	)
 	args = parser.parse_args()
+
+	if args.max_failures < 1:
+		parser.error("--max-failures must be at least 1.")
 
 	if args.quiet:
 		level = logging.ERROR
@@ -402,7 +489,8 @@ if __name__ == "__main__":
 		args.diff_url,
 		args.geckodriver_path,
 		args.default_recipient,
-		args.default_page_load_wait_time
+		args.default_page_load_wait_time,
+		args.max_failures
 	)
 	clear_old_files(args.cache_dir, args.max_age)
 	clear_old_files(args.diff_dir, args.max_age)
