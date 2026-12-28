@@ -8,8 +8,10 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import time
 from enum import Enum
+from pathlib import Path
 
 import bs4
 import selenium.webdriver.remote.webdriver
@@ -21,6 +23,8 @@ from selenium.webdriver.firefox.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 
 spec = importlib.util.spec_from_file_location("notifier.py", "/usr/local/bin/notifier.py")
+if spec is None or spec.loader is None:
+    raise ImportError("Cannot load '/usr/local/bin/notifier.py'.")
 notifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(notifier)
 
@@ -46,20 +50,24 @@ class NoContentError(Exception):
     pass
 
 
-def send_notification(recipient: str, message: str):
+def send_notification(recipient: str, message: str) -> None:
     if not recipient:
         return
 
     notifier.send_notification("Website Watcher", message, recipient)
 
 
-def wait_for_content(css_selector: str, max_wait: int):
+def wait_for_content(
+    web_driver: selenium.webdriver.remote.webdriver.WebDriver,
+    css_selector: str,
+    max_wait: int,
+) -> None:
     last_content = None
     stable_since = time.monotonic()
 
-    def is_stable(web_driver):
+    def is_stable(d: selenium.webdriver.remote.webdriver.WebDriver) -> bool:
         nonlocal last_content, stable_since
-        content = web_driver.execute_script(
+        content = d.execute_script(
             "return Array.from(document.querySelectorAll(arguments[0]), e => e.outerHTML).join('')", css_selector
         )
         if content != last_content:
@@ -69,7 +77,7 @@ def wait_for_content(css_selector: str, max_wait: int):
 
     start = time.monotonic()
     try:
-        WebDriverWait(driver, max_wait, poll_frequency=0.1).until(is_stable)
+        WebDriverWait(web_driver, max_wait, poll_frequency=0.1).until(is_stable)
     except TimeoutException:
         logging.warning(f"  Content did not settle within {max_wait}s, using it as it is.")
     except JavascriptException:
@@ -78,52 +86,61 @@ def wait_for_content(css_selector: str, max_wait: int):
         time.sleep(max(0.0, max_wait - (time.monotonic() - start)))
 
 
-def get_rendered_dom(url: str, css_selector: str, max_wait: int, geckodriver_path: str):
+def get_driver(geckodriver_path: str) -> selenium.webdriver.remote.webdriver.WebDriver:
     global driver
 
-    if driver is None:
-        logging.info("  Initializing selenium driver...")
-        options = Options()
-        options.add_argument("-headless")
-        firefox_service = service.Service(executable_path=geckodriver_path, log_path=os.devnull)
-        driver = webdriver.Firefox(service=firefox_service, options=options)
-        driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    if driver is not None:
+        return driver
+
+    logging.info("  Initializing selenium driver...")
+    options = Options()
+    options.add_argument("-headless")
+    firefox_service = service.Service(executable_path=geckodriver_path, log_path=os.devnull)
+    new_driver = webdriver.Firefox(service=firefox_service, options=options)
+
+    # Remember the driver right away, so it gets closed even if configuring it fails
+    driver = new_driver
+    new_driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    return new_driver
+
+
+def get_rendered_dom(url: str, css_selector: str, max_wait: int, geckodriver_path: str) -> str:
+    web_driver = get_driver(geckodriver_path)
 
     logging.info("  Fetching page...")
-    driver.get(url)
+    web_driver.get(url)
 
     # The page is loaded at this point, but JavaScript might still be adding content
     logging.info(f"  Waiting up to {max_wait}s for content to settle...")
-    wait_for_content(css_selector, max_wait)
+    wait_for_content(web_driver, css_selector, max_wait)
 
     # Get full DOM and remove all carriage returns as this will cause problems with caching
-    return driver.execute_script("return document.documentElement.outerHTML").replace("\r", "")
+    return web_driver.execute_script("return document.documentElement.outerHTML").replace("\r", "")
 
 
-def get_file_name_for_url(url: str):
+def get_file_name_for_url(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
-def get_file_path_for_url(url: str, base_dir: str):
-    filename = get_file_name_for_url(url)
-    return os.path.join(base_dir, filename)
+def get_file_path_for_url(url: str, base_dir: str) -> Path:
+    return Path(base_dir) / get_file_name_for_url(url)
 
 
-def read_cache(url: str, cache_dir: str):
+def read_cache(url: str, cache_dir: str) -> tuple[str, list[str]]:
     filepath = get_file_path_for_url(url, cache_dir)
 
-    if not os.path.isfile(filepath):
-        return False, False
+    if not filepath.is_file():
+        return "", []
 
-    with open(filepath) as fh:
+    with filepath.open() as fh:
         lines = fh.readlines()
-        return lines[0].replace("\n", ""), list(map(lambda x: x.replace("\n", ""), lines[1:]))
+        return lines[0].replace("\n", ""), [line.replace("\n", "") for line in lines[1:]]
 
 
-def write_cache(url: str, css_selector: str, content: list[str], cache_dir: str):
+def write_cache(url: str, css_selector: str, content: list[str], cache_dir: str) -> None:
     filepath = get_file_path_for_url(url, cache_dir)
 
-    with open(filepath, "w") as fh:
+    with filepath.open("w") as fh:
         fh.write(css_selector + "\n")
         for line in content:
             fh.write(line)
@@ -131,16 +148,16 @@ def write_cache(url: str, css_selector: str, content: list[str], cache_dir: str)
                 fh.write("\n")
 
 
-def get_failure_file_path(url: str, cache_dir: str):
-    return get_file_path_for_url(url, cache_dir) + "_failures"
+def get_failure_file_path(url: str, cache_dir: str) -> Path:
+    return Path(cache_dir) / f"{get_file_name_for_url(url)}_failures"
 
 
 def count_failure(url: str, cache_dir: str) -> int:
     filepath = get_failure_file_path(url, cache_dir)
     failures = 0
 
-    if os.path.isfile(filepath):
-        with open(filepath) as fh:
+    if filepath.is_file():
+        with filepath.open() as fh:
             try:
                 failures = int(fh.read())
             except ValueError:
@@ -148,7 +165,7 @@ def count_failure(url: str, cache_dir: str) -> int:
 
     failures += 1
 
-    with open(filepath, "w") as fh:
+    with filepath.open("w") as fh:
         fh.write(str(failures))
 
     return failures
@@ -158,33 +175,19 @@ def reset_failures(url: str, cache_dir: str) -> int:
     filepath = get_failure_file_path(url, cache_dir)
     failures = 0
 
-    if os.path.isfile(filepath):
-        with open(filepath) as fh:
+    if filepath.is_file():
+        with filepath.open() as fh:
             try:
                 failures = int(fh.read())
             except ValueError:
                 logging.warning(f"Ignoring invalid failure count in '{filepath}'.")
 
-        os.unlink(filepath)
+        filepath.unlink()
 
     return failures
 
 
-def check_if_url_changed(
-    page: dict, wait_time: int, cache_dir: str, diff_dir: str, geckodriver_path: str, recipient: str, max_failures: int
-) -> tuple[DiffResult, str]:
-
-    nickname = page["name"]
-    url = page["url"]
-    css_selector = page.get("css_selector", "html")
-    remove_css_selectors = page.get("remove_css_selectors", [])
-
-    logging.info(f"Checking '{nickname}' for changes...")
-    logging.info("  Loading DOM...")
-
-    # Get full rendered DOM
-    rendered_dom = get_rendered_dom(url, css_selector, wait_time, geckodriver_path)
-
+def extract_content(rendered_dom: str, css_selector: str, remove_css_selectors: list[str]) -> list[str]:
     # Load it into the BeautifulSoup parser
     dom_parser = bs4.BeautifulSoup(rendered_dom, "html.parser")
 
@@ -203,10 +206,7 @@ def check_if_url_changed(
         # Remove everything that matches a filter_css_selector
         for selector in remove_css_selectors:
             # Use parent as the selector as the selector might match the current parts tag itself
-            if part.parent:
-                part_to_search_in = part.parent
-            else:
-                part_to_search_in = part
+            part_to_search_in = part.parent or part
 
             for to_decompose in part_to_search_in.select(selector):
                 to_decompose.decompose()
@@ -217,6 +217,26 @@ def check_if_url_changed(
         # Add separator if not the last element
         if idx != len(relevant_parts) - 1:
             content_to_compare.append("##### SEGEMENT SEPARATOR #####")
+
+    return content_to_compare
+
+
+def check_if_url_changed(
+    page: dict, wait_time: int, cache_dir: str, diff_dir: str, geckodriver_path: str, recipient: str, max_failures: int
+) -> tuple[DiffResult, str]:
+
+    nickname = page["name"]
+    url = page["url"]
+    css_selector = page.get("css_selector", "html")
+    remove_css_selectors = page.get("remove_css_selectors", [])
+
+    logging.info(f"Checking '{nickname}' for changes...")
+    logging.info("  Loading DOM...")
+
+    # Get full rendered DOM
+    rendered_dom = get_rendered_dom(url, css_selector, wait_time, geckodriver_path)
+
+    content_to_compare = extract_content(rendered_dom, css_selector, remove_css_selectors)
 
     # Most likely the page did not load properly, keep the cache as it is
     if not content_to_compare:
@@ -242,8 +262,7 @@ def check_if_url_changed(
 
     # If the css_selector changed, we need to re-init everything
     if css_selector != cached_css_selector:
-        cache_file_path = get_file_path_for_url(url, cache_dir)
-        os.unlink(cache_file_path)
+        get_file_path_for_url(url, cache_dir).unlink()
         return DiffResult.SELECTOR_CHANGED, ""
 
     # Write the new segment to the cache
@@ -251,65 +270,67 @@ def check_if_url_changed(
 
     # Diff it
     logging.info("  Diffing...")
-    diff_file_path = get_file_path_for_url(url, diff_dir) + f"_diff_{int(time.time() * 1000)}.html"
+    diff_file_path = Path(diff_dir) / f"{get_file_name_for_url(url)}_diff_{int(time.time() * 1000)}.html"
     if cached_segment != content_to_compare:
         # Create the diff result
-        with open(diff_file_path, "w") as diff_file_handle:
+        with diff_file_path.open("w") as diff_file_handle:
             html = difflib.HtmlDiff(tabsize=4, wrapcolumn=80).make_file(cached_segment, content_to_compare)
             soup = bs4.BeautifulSoup(html, "html.parser")
             header = soup.new_tag("h3")
             header.string = f"[{nickname}] Change detected at {datetime.datetime.now()}"
-            soup.body.insert(0, header)
+            if soup.body is not None:
+                soup.body.insert(0, header)
             diff_file_handle.write(soup.prettify())
 
         # Return the diff file name
         logging.info("Page changed.")
-        return DiffResult.CHANGE, os.path.basename(diff_file_path)
+        return DiffResult.CHANGE, diff_file_path.name
 
     logging.info("No change detected.")
     return DiffResult.NO_CHANGE, ""
 
 
-def clear_old_files(base_dir: str, max_age_in_seconds: int):
-    for entry in os.listdir(base_dir):
-        path = os.path.join(base_dir, entry)
-        if os.path.isfile(path) and time.time() - os.path.getmtime(path) > max_age_in_seconds:
-            os.unlink(path)
+def clear_old_files(base_dir: str, max_age_in_seconds: int) -> None:
+    for path in Path(base_dir).iterdir():
+        if path.is_file() and time.time() - path.stat().st_mtime > max_age_in_seconds:
+            path.unlink()
 
 
-def parse_pages_config(pages_config_path: str):
-    def check_key_exists(data: dict, config_key: str, page_idx: int = -1):
-        if config_key not in data:
-            message = f"Missing key `{config_key}`"
+def check_key_exists(data: dict, config_key: str, page_idx: int = -1) -> None:
+    if config_key not in data:
+        message = f"Missing key `{config_key}`"
 
-            if page_idx >= 0:
-                message += f" in page {page_idx} ({data.get('name')})."
-            else:
-                message += " at the top level."
+        if page_idx >= 0:
+            message += f" in page {page_idx} ({data.get('name')})."
+        else:
+            message += " at the top level."
 
-            raise ValueError(message)
+        raise ValueError(message)
 
-    def check_unknown_keys(data: dict, allowed_keys: list, page_idx: int = -1):
-        diff = [item for item in data if item not in allowed_keys]
-        if len(diff) != 0:
-            message = f"Extraneous keys {diff}"
 
-            if page_idx >= 0:
-                message += f" in page {page_idx + 1}."
-            else:
-                message += " at the top level."
+def check_unknown_keys(data: dict, allowed_keys: list, page_idx: int = -1) -> None:
+    diff = [item for item in data if item not in allowed_keys]
+    if len(diff) != 0:
+        message = f"Extraneous keys {diff}"
 
-            logging.warning(message)
+        if page_idx >= 0:
+            message += f" in page {page_idx + 1}."
+        else:
+            message += " at the top level."
 
-    if not os.path.isfile(pages_config_path):
+        logging.warning(message)
+
+
+def parse_pages_config(pages_config_path: str) -> list[dict]:
+    if not Path(pages_config_path).is_file():
         raise ValueError(f"Then config file '{pages_config_path}' does not exist.")
 
-    with open(pages_config_path) as fh:
+    with Path(pages_config_path).open() as fh:
         # Parse JSON and check for consistency
         try:
             pages_conf = json.load(fh)
         except json.JSONDecodeError as jde:
-            raise ValueError(f"Failed to read config: {jde}")
+            raise ValueError(f"Failed to read config: {jde}") from jde
 
         if not isinstance(pages_conf, list):
             raise ValueError("The list of pages is not a list.")
@@ -325,23 +346,70 @@ def parse_pages_config(pages_config_path: str):
         return pages_conf
 
 
+def handle_failure(page: dict, cache_dir: str, recipient: str, max_failures: int, error: Exception) -> None:
+    nickname = page["name"]
+    url = page["url"]
+    failures = count_failure(url, cache_dir)
+    error_message = f"Could not check [{nickname}]({url}), {failures} time(s) in a row: {error}"
+
+    # Keep the cache from expiring while the page is failing
+    cache_file_path = get_file_path_for_url(url, cache_dir)
+    if cache_file_path.is_file():
+        os.utime(cache_file_path)
+
+    if failures >= max_failures:
+        logging.error(error_message)
+    else:
+        logging.warning(error_message)
+
+    # Notify only once per outage
+    if failures == max_failures:
+        reason = str(error) if isinstance(error, NoContentError) else "The page could not be loaded."
+        message = f"URL could not be checked: [{nickname}]({url}), {failures} times in a row.\n{reason}"
+        send_notification(recipient, message)
+
+
+def report_result(
+    page: dict, result: DiffResult, file_name: str, recipient: str, cache_url: str | None, diff_url: str | None
+) -> None:
+    nickname = page["name"]
+    url = page["url"]
+
+    if result == DiffResult.INITIALIZED:
+        message = f"Initialized new URL to watch: [{nickname}]({url})."
+        message += f"\nUsed CSS selector: `{page.get('css_selector', 'html')}`."
+
+        if cache_url is not None:
+            message += "\nThe segment that will be scanned for can be checked"
+            message += f" for correctness [here]({cache_url}{file_name})."
+            message += "\nFirst line is the css selector and not part of the segment."
+
+        send_notification(recipient, message)
+    elif result == DiffResult.CHANGE:
+        message = f"URL changed: [{nickname}]({url})."
+
+        if diff_url is not None:
+            message += f"\nThe diff result can be found [here]({diff_url}{file_name})."
+
+        send_notification(recipient, message)
+
+
 def check_change(
     pages: list[dict],
     cache_dir: str,
-    cache_url: str,
+    cache_url: str | None,
     diff_dir: str,
-    diff_url: str,
+    diff_url: str | None,
     geckodriver_path: str,
-    default_recipient: str = None,
+    default_recipient: str | None = None,
     default_page_load_wait_time: int = 15,
     max_failures: int = 3,
-):
+) -> None:
 
     for page in pages:
         nickname = page["name"]
         url = page["url"]
         recipient = page.get("recipient", default_recipient)
-        css_selector = page.get("css_selector", "html")
         wait_time = page.get("page_load_wait_time", default_page_load_wait_time)
 
         # Maybe has to run twice if the selector changed
@@ -350,66 +418,28 @@ def check_change(
                 result, file_name = check_if_url_changed(
                     page, wait_time, cache_dir, diff_dir, geckodriver_path, recipient, max_failures
                 )
-            except ValueError as ve:
-                error_message = f"Error occured for [{nickname}]({url}): {ve}"
-                logging.error(error_message)
-                send_notification(recipient, error_message)
-                break
-            except NoSuchElementException as nsee:
-                error_message = f"Error occured for [{nickname}]({url}): {nsee}"
+            except (ValueError, NoSuchElementException) as err:
+                error_message = f"Error occured for [{nickname}]({url}): {err}"
                 logging.error(error_message)
                 send_notification(recipient, error_message)
                 break
             # urllib3 errors occur if the driver itself does not respond in time
             except (WebDriverException, urllib3.exceptions.HTTPError, NoContentError) as e:
-                failures = count_failure(url, cache_dir)
-                error_message = f"Could not check [{nickname}]({url}), {failures} time(s) in a row: {e}"
-
-                # Keep the cache from expiring while the page is failing
-                cache_file_path = get_file_path_for_url(url, cache_dir)
-                if os.path.isfile(cache_file_path):
-                    os.utime(cache_file_path)
-
-                if failures >= max_failures:
-                    logging.error(error_message)
-                else:
-                    logging.warning(error_message)
-
-                # Notify only once per outage
-                if failures == max_failures:
-                    reason = str(e) if isinstance(e, NoContentError) else "The page could not be loaded."
-                    message = f"URL could not be checked: [{nickname}]({url}), {failures} times in a row.\n{reason}"
-                    send_notification(recipient, message)
+                handle_failure(page, cache_dir, recipient, max_failures, e)
 
                 # The driver might be in a broken state, start with a fresh one for the next page
                 close_driver()
                 break
 
-            if result == DiffResult.INITIALIZED:
-                message = f"Initialized new URL to watch: [{nickname}]({url})."
-                message += f"\nUsed CSS selector: `{css_selector}`."
-
-                if cache_url is not None:
-                    message += "\nThe segment that will be scanned for can be checked"
-                    message += f" for correctness [here]({cache_url}{file_name})."
-                    message += "\nFirst line is the css selector and not part of the segment."
-
-                send_notification(recipient, message)
-            elif result == DiffResult.CHANGE:
-                message = f"URL changed: [{nickname}]({url})."
-
-                if diff_url is not None:
-                    message += f"\nThe diff result can be found [here]({diff_url}{file_name})."
-
-                send_notification(recipient, message)
-            elif result == DiffResult.SELECTOR_CHANGED:
-                # Repeat the check for initalization
+            # Repeat the check for initalization
+            if result == DiffResult.SELECTOR_CHANGED:
                 continue
 
+            report_result(page, result, file_name, recipient, cache_url, diff_url)
             break
 
 
-def close_driver():
+def close_driver() -> None:
     global driver
 
     if driver is not None:
@@ -466,7 +496,7 @@ if __name__ == "__main__":
         "--max-failures",
         type=int,
         default=3,
-        help=("Send a notification if a website could not be checked in this many consecutive runs. Defaults to 3."),
+        help="Send a notification if a website could not be checked in this many consecutive runs. Defaults to 3.",
     )
     parser.add_argument("--quiet", "-q", action="store_true", help="Supress output (except errors and stack traces).")
     parser.add_argument(
@@ -484,7 +514,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=level, format="[%(asctime)s] %(levelname)8s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 
     if args.diff_url is not None:
-        if not any(args.diff_url.startswith(proto) for proto in ["http://", "https://"]):
+        if not re.match(r"https?://", args.diff_url):
             raise ValueError("--diff-url is not valid (protocol missing or invalid).")
 
         # Add endpoint path terminator if it is missing
@@ -493,19 +523,19 @@ if __name__ == "__main__":
 
     # Create directories if they do not exist
     for directory in [args.cache_dir, args.diff_dir]:
-        if not os.path.isdir(directory):
-            os.makedirs(directory)
+        if not Path(directory).is_dir():
+            Path(directory).mkdir(parents=True)
 
     try:
         pages_config = parse_pages_config(args.pages)
-    except ValueError as err:
-        msg = f"Error in config file: {err}"
+    except ValueError as config_error:
+        msg = f"Error in config file: {config_error}"
         send_notification(args.default_recipient, msg)
         logging.error(msg)
         close_driver()
         exit(1)
 
-    start = time.time()
+    run_start = time.time()
     check_change(
         pages_config,
         args.cache_dir,
