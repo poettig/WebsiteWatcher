@@ -15,9 +15,10 @@ import bs4
 import selenium.webdriver.remote.webdriver
 import urllib3
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, WebDriverException
+from selenium.common.exceptions import JavascriptException, NoSuchElementException, TimeoutException, WebDriverException
 from selenium.webdriver.firefox import service
 from selenium.webdriver.firefox.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
 
 spec = importlib.util.spec_from_file_location("notifier.py", "/usr/local/bin/notifier.py")
 notifier = importlib.util.module_from_spec(spec)
@@ -27,6 +28,8 @@ CONFIG_REQUIRED_PAGE_KEYS = ["name", "url"]
 CONFIG_OPTIONAL_PAGE_KEYS = ["css_selector", "recipient", "page_load_wait_time", "remove_css_selectors"]
 # Must be lower than the 120s after which selenium gives up waiting for the driver
 PAGE_LOAD_TIMEOUT = 60
+# How long the watched content has to stay unchanged to count as loaded
+CONTENT_QUIET_TIME = 2
 
 print_progress: bool = True
 driver: selenium.webdriver.remote.webdriver.WebDriver | None = None
@@ -46,7 +49,33 @@ def send_notification(recipient: str, message: str):
 	notifier.send_notification("Website Watcher", message, recipient)
 
 
-def get_rendered_dom(url: str, wait_time: int, geckodriver_path: str):
+def wait_for_content(css_selector: str, max_wait: int):
+	last_content = None
+	stable_since = time.monotonic()
+
+	def is_stable(web_driver):
+		nonlocal last_content, stable_since
+		content = web_driver.execute_script(
+			"return Array.from(document.querySelectorAll(arguments[0]), e => e.outerHTML).join('')",
+			css_selector
+		)
+		if content != last_content:
+			last_content = content
+			stable_since = time.monotonic()
+		return bool(content) and time.monotonic() - stable_since >= CONTENT_QUIET_TIME
+
+	start = time.monotonic()
+	try:
+		WebDriverWait(driver, max_wait, poll_frequency=0.1).until(is_stable)
+	except TimeoutException:
+		logging.warning(f"  Content did not settle within {max_wait}s, using it as it is.")
+	except JavascriptException:
+		# The browser does not know all selectors BeautifulSoup supports, e.g. ':-soup-contains()'
+		logging.warning(f"  Cannot watch '{css_selector}' in the browser, waiting {max_wait}s instead.")
+		time.sleep(max(0.0, max_wait - (time.monotonic() - start)))
+
+
+def get_rendered_dom(url: str, css_selector: str, max_wait: int, geckodriver_path: str):
 	global driver
 
 	if driver is None:
@@ -60,9 +89,9 @@ def get_rendered_dom(url: str, wait_time: int, geckodriver_path: str):
 	logging.info("  Fetching page...")
 	driver.get(url)
 
-	# Wait a bit for selenium to finish
-	logging.info(f"  Waiting {wait_time}s for page to load...")
-	time.sleep(wait_time)
+	# The page is loaded at this point, but JavaScript might still be adding content
+	logging.info(f"  Waiting up to {max_wait}s for content to settle...")
+	wait_for_content(css_selector, max_wait)
 
 	# Get full DOM and remove all carriage returns as this will cause problems with caching
 	return driver.execute_script("return document.documentElement.outerHTML").replace("\r", "")
@@ -157,7 +186,7 @@ def check_if_url_changed(
 	logging.info("  Loading DOM...")
 
 	# Get full rendered DOM
-	rendered_dom = get_rendered_dom(url, wait_time, geckodriver_path)
+	rendered_dom = get_rendered_dom(url, css_selector, wait_time, geckodriver_path)
 
 	# Only report the page as back if it was reported as unreachable before
 	failures = reset_failures(url, cache_dir)
@@ -303,7 +332,7 @@ def check_change(
 	diff_url: str,
 	geckodriver_path: str,
 	default_recipient: str = None,
-	default_page_load_wait_time: int = 5,
+	default_page_load_wait_time: int = 15,
 	max_failures: int = 3
 ):
 
@@ -423,8 +452,11 @@ if __name__ == "__main__":
 	parser.add_argument(
 		"--default-page-load-wait-time", "-t",
 		type=int,
-		default=5,
-		help="The default time to wait for a page to load if not given in a page configuration. Defaults to 5 seconds."
+		default=15,
+		help=(
+			"The default maximum time to wait for the content of a page to settle if not given in a page configuration."
+			" Defaults to 15 seconds."
+		)
 	)
 	parser.add_argument(
 		"--max-failures",
