@@ -382,7 +382,7 @@ def report_result(
         if cache_url is not None:
             message += "\nThe segment that will be scanned for can be checked"
             message += f" for correctness [here]({cache_url}{file_name})."
-            message += "\nFirst line is the css selector and not part of the segment."
+            message += "\nFirst line is the CSS selector and not part of the segment."
 
         send_notification(recipient, message)
     elif result == DiffResult.CHANGE:
